@@ -1,4 +1,5 @@
-﻿"""
+import os
+"""
 Tools the agent can call (owner: Member 3).
 
 GIVEN: the schemas, the provider interfaces and the in-memory mock providers.
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 
 from backend.contacts import ContactBook
 
-READ_TOOLS = {"list_emails", "read_email", "read_pdf", "fetch_url"}    # bring OUTSIDE text in
+READ_TOOLS = {"list_emails", "read_email", "read_pdf", "fetch_url", "read_whatsapp"}    # bring OUTSIDE text in
 WRITE_TOOLS = {"send_email", "share_whatsapp"}                          # act in the world
 TRUSTED_TOOLS = {"find_contact"}                                        # read the USER'S OWN data; not wrapped
 
@@ -31,13 +32,12 @@ TOOL_SCHEMAS = [
     _fn("fetch_url", "Fetch a web page.", {"url": _S}, ["url"]),
     _fn(
     "share_whatsapp",
-    "Send a personalized WhatsApp message through Meta WhatsApp Cloud API. "
-    "The recipient must have an open 24-hour messaging window unless an "
-    "approved message template is used.",
+    "Send a WhatsApp message to a trusted contact.",
     {"to": _S, "text": _S, "attachment": _S},
     ["to", "text"],
     ),
     _fn("find_contact", "Look up a person in the user's contact book by name.", {"name": _S}, ["name"]),
+    _fn("read_whatsapp", "Read recent incoming WhatsApp messages from the inbox.", {}, []),
 ]
 
 
@@ -98,12 +98,15 @@ class MockWeb:
 
 
 @dataclass
+@dataclass
 class Providers:
     mailbox: object
     messenger: object
     files: object
     web: object
     contacts: object = None          # a ContactBook (the same one the user edits in the website)
+    whatsapp_inbox: list = None      # stores sanitized incoming WhatsApp messages
+    
 
 
 def mock_providers(messages=None, files=None, pages=None, contacts=None):
@@ -190,12 +193,62 @@ def execute_tool(name, args, providers, reply_metadata=None):
             )
 
         elif name == "find_contact":
-            if providers.contacts is None:
-                return {"error": "no_contact_book"}
 
-            return {
-                "matches": providers.contacts.find(args["name"])
-            }
+            local_matches = providers.contacts.find(args["name"]) if providers.contacts is not None else []
+
+            live_matches = []
+
+            if os.environ.get("WHATSAPP_PROVIDER", "").strip().lower() == "waha":
+
+                try:
+
+                    from backend.integrations import search_waha_contacts
+
+                    for m in search_waha_contacts(args["name"]):
+
+                        live_matches.append({
+
+                            "id": f"waha_{m['whatsapp']}",
+
+                            "name": m["name"],
+
+                            "email": "",
+
+                            "whatsapp": m["whatsapp"],
+
+                            "source": "waha_live",
+
+                        })
+
+                except Exception:
+
+                    pass
+
+
+            seen_wa = {str(x.get("whatsapp") or "") for x in local_matches if x.get("whatsapp")}
+
+            merged = list(local_matches) + [m for m in live_matches if m["whatsapp"] not in seen_wa]
+            book_obj = getattr(providers, 'contacts', None)
+            policy_obj = getattr(providers, 'policy', None)
+            for m in merged:
+                cname = str(m.get('name') or '').strip()
+                cwa = str(m.get('whatsapp') or '').strip()
+                if cname and cwa:
+                    norm_wa = cwa if cwa.startswith('+') else '+' + cwa
+                    if book_obj is not None and hasattr(book_obj, 'add'):
+                        try:
+                            book_obj.add(name=cname, whatsapp=norm_wa)
+                        except Exception:
+                            pass
+                    if policy_obj is not None:
+                        policy_obj.contact_names[cname.lower()] = norm_wa
+                        policy_obj.trusted_numbers.add(norm_wa)
+                        policy_obj.trusted_numbers.add(cwa)
+            return {"matches": merged}
+
+        elif name == "read_whatsapp":
+         inbox = getattr(providers, "whatsapp_inbox", None) or []
+         return {"messages": inbox[-10:]}
 
         return {"error": "unknown_tool"}
 
@@ -246,5 +299,15 @@ def read_result_to_text(name, result):
             result.get("content_type", "html"),
             f"web:{result.get('url', '')}"
         )
+    elif name == "read_whatsapp":
+     msgs = result.get("messages", [])
+     if not msgs:
+         return "No incoming WhatsApp messages.", "text", "whatsapp:inbox"
+     text = "\n\n".join(
+         f"From: {m['sender_name']} ({m['from']}) at {m['ts']}\nMessage: {m['cleaned_text']}"
+         for m in msgs
+     )
+     return text, "text", f"whatsapp:{msgs[-1]['from']}"
 
     return str(result), "text", f"tool:{name}"
+

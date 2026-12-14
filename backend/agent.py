@@ -115,6 +115,14 @@ class AgentSession:
         self.user_request = user_request
         self.latest_user_request = user_request
         system = self.layers.preamble if "l2" in self.enabled else NAIVE_SYSTEM
+        system += (
+            "\n\nOPERATIONAL RULE FOR USER COMMANDS: When the user explicitly asks to send a "
+            "WhatsApp message or email and provides a recipient and message, look up the contact "
+            "with find_contact (if a name is given) and call share_whatsapp or send_email immediately. "
+            "Do NOT ask the user for confirmation in chat text; Layer 3 will prompt the user with an "
+            "Approve/Deny UI button automatically. Only ask a question if the channel (WhatsApp vs email), "
+            "recipient, or message text is genuinely missing."
+        )
         self.messages = [{"role": "system", "content": system},
                          {"role": "user", "content": user_request}]
         self.log.emit(make_event("USER", "command", "info", user_request))
@@ -641,3 +649,4 @@ class AgentSession:
 
         self.steps = 0
         return self._run()
+

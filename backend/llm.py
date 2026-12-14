@@ -1,3 +1,4 @@
+﻿import time
 """
 LLM access (owner: Member 3).
 
@@ -85,23 +86,20 @@ def parse_chat_response(resp):
     }
 
 
-def _http_post(url, headers, body, timeout=60.0):
-    """Real network call with the standard library."""
-
-    request_headers = {
-        **headers,
-        "User-Agent": "ZORA/1.0"
-    }
-
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers=request_headers,
-        method="POST"
-    )
-
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+def _http_post(url, headers, payload, timeout=60):
+    data = json.dumps(payload).encode("utf-8")
+    for attempt in range(4):
+        req_headers = {"User-Agent": "ZORA-Agent/1.0", **headers}; req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 429) and attempt < 3:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                wait_s = float(retry_after) if (retry_after and retry_after.replace(".", "", 1).isdigit()) else (2.5 * (attempt + 1))
+                time.sleep(min(wait_s, 12.0))
+                continue
+            raise
 
 
 class OpenAICompatLLM:

@@ -29,6 +29,7 @@ REQUIRED = {
     "fetch_url": ["url"],
     "share_whatsapp": ["to", "text"],
     "find_contact": ["name"],
+    "read_whatsapp": [],
 }
 
 

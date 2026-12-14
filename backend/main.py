@@ -1,4 +1,8 @@
-﻿"""
+﻿from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env", override=True)
+
+"""
 FastAPI glue (GIVEN). All the logic lives in backend/api.py.
 
 Run:
@@ -10,26 +14,19 @@ Supports:
     - Gmail integration
     - Meta WhatsApp Cloud API
 """
-import hashlib
 import hmac
-import json
 import time
 import os
-import secrets
 from fastapi import Request, BackgroundTasks
-from fastapi.responses import PlainTextResponse
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 
 from backend import api
 from backend.contacts import ContactBook
 from backend.layer3 import Policy
 from backend.integrations import (
     GmailMailbox,
-    WhatsAppMessenger,
-    WindowTracker,
 )
 from backend.llm import InjectableVictimLLM, OpenAICompatLLM
 from backend.tools import mock_providers
@@ -37,13 +34,16 @@ from backend.pdf_provider import LocalPDFReader
 from backend.web_fetcher import SafeWebFetcher
 
 
-whatsapp_tracker = WindowTracker()
 whatsapp_webhook_events = []
+whatsapp_inbox = []
 whatsapp_owner_sessions = {}
 
 # Prevent duplicate inbound WhatsApp messages.
 whatsapp_processed_message_ids = set()
 whatsapp_processed_message_order = []
+
+
+from backend.integrations import WAHAMessenger
 
 
 def build_state():
@@ -58,7 +58,7 @@ def build_state():
     )
 
     policy = Policy(
-        approval_mode=os.environ.get("APPROVAL_MODE", "auto_explicit")
+        approval_mode=os.environ.get("APPROVAL_MODE", "ask")
     )
 
     def providers_factory(msgs):
@@ -66,6 +66,7 @@ def build_state():
         providers = mock_providers(msgs)
 
         providers.web = SafeWebFetcher()
+        providers.policy = policy
         providers.files = LocalPDFReader(pdf_dir=policy.pdf_dir)
 
         providers.mailbox = GmailMailbox(
@@ -79,52 +80,19 @@ def build_state():
             ),
         )
 
-        # Meta WhatsApp Cloud API
-        phone_number_id = os.environ.get('WHATSAPP_PHONE_NUMBER_ID')
-        whatsapp_token = os.environ.get('WHATSAPP_TOKEN')
-
-        if phone_number_id and whatsapp_token:
-            import requests
-
-            def whatsapp_post(url, headers, payload):
-                response = requests.post(
-                    url, headers=headers, json=payload, timeout=20
-                )
-                response.raise_for_status()
-                return response.json()
-
-            def whatsapp_upload(url, headers, target):
-                with target.open("rb") as file:
-                    response = requests.post(
-                        url,
-                        headers=headers,
-                        data={
-                            "messaging_product": "whatsapp",
-                            "type": "application/pdf"
-                        },
-                        files={
-                            "file": (
-                                target.name,
-                                file,
-                                "application/pdf"
-                            )
-                        },
-                        timeout=30
-                    )
-                response.raise_for_status()
-                return response.json()
-
-            providers.messenger = WhatsAppMessenger(
-                phone_number_id=phone_number_id,
-                token=whatsapp_token,
-                post_fn=whatsapp_post,
-                tracker=whatsapp_tracker,
-                upload_fn=whatsapp_upload,
-                pdf_dir=policy.pdf_dir
+        # providers.messenger defaults to MockMessenger until WAHAMessenger is wired in.
+        if os.environ.get("WHATSAPP_PROVIDER", "").strip().lower() == "waha":
+            providers.messenger = WAHAMessenger(
+                base_url=os.environ.get("WAHA_URL", "http://localhost:3000").strip(),
+                session=os.environ.get("WAHA_SESSION", "default").strip(),
+                api_key=os.environ.get("WAHA_API_KEY", "").strip(),
             )
+
+        providers.whatsapp_inbox = whatsapp_inbox
 
         # IMPORTANT: return initialized providers
         return providers
+       
 
     return api.AppState(
         llm_factory,
@@ -137,16 +105,6 @@ def build_state():
 state = build_state()
 
 app = FastAPI(title="ZORA API")
-@app.middleware("http")
-async def webhook_only_mode(request: Request, call_next):
-    if os.getenv("WEBHOOK_ONLY_MODE") == "1":
-        if request.url.path != "/webhooks/whatsapp":
-            return JSONResponse(
-                {"error": "Endpoint unavailable"},
-                status_code=404,
-            )
-
-    return await call_next(request)
 
 app.add_middleware(
     CORSMiddleware,
@@ -225,24 +183,6 @@ def settings_set(payload: dict):
 def events(session_id: str):
     return api.handle_events(state, session_id)
 
-@app.get("/webhooks/whatsapp")
-async def verify_whatsapp_webhook(request: Request):
-    mode = request.query_params.get("hub.mode")
-    token = request.query_params.get("hub.verify_token")
-    challenge = request.query_params.get("hub.challenge")
-
-    verify_token = os.getenv("WHATSAPP_VERIFY_TOKEN")
-
-    if (
-        mode == "subscribe"
-        and verify_token
-        and token
-        and secrets.compare_digest(token, verify_token)
-        and challenge
-    ):
-        return PlainTextResponse(challenge)
-
-    return PlainTextResponse("Verification failed", status_code=403)
 
 def normalize_whatsapp_number(number):
     return re.sub(r"\D", "", str(number or ""))
@@ -287,13 +227,68 @@ def process_whatsapp_message(sender, message_id, message_type, text):
         None,
     )
 
-    # Only the configured owner can control the personal ZORA agent.
+    # CASE A: External sender (not the owner) -> Untrusted Data Plane
+    # Run Layer 1 (Ingress Normalization) + Layer 2 (Context Isolation) and store in inbox.
     if not owner or not hmac.compare_digest(sender_number, owner):
+        layers = state.get_layers()
+        safe_text = text if isinstance(text, str) else f"[{message_type or 'media'} message]"
+
+        # Layer 1: Ingress Normalization & Risk Inspection
+        l1 = layers.normalize(safe_text, content_type="text")
+
+        # Layer 2: Context Isolation
+        l2 = api.isolate_layer(
+            layers,
+            l1["cleaned_text"],
+            source=f"whatsapp:{sender_number}",
+            use_slm=False,
+            quarantine=False,
+        )
+
+        # Look up sender's friendly name from ContactBook if saved
+        sender_name = sender_number
+        if state.contacts is not None:
+            for contact in state.contacts.list():
+                if normalize_whatsapp_number(contact.get("whatsapp", "")) == sender_number:
+                    sender_name = contact.get("name") or sender_number
+                    break
+
+        whatsapp_inbox.append({
+            "id": message_id,
+            "from": sender_number,
+            "sender_name": sender_name,
+            "raw_text": safe_text,
+            "cleaned_text": l1["cleaned_text"],
+            "isolated_text": l2["isolated_text"],
+            "risk_score": l1.get("risk_score", 0),
+            "ts": time.strftime("%H:%M:%S"),
+        })
+        del whatsapp_inbox[:-100]
+
         if event is not None:
-            event["authorization"] = "rejected"
+            event["authorization"] = "untrusted_data_isolated"
+            event["sender_name"] = sender_name
+            event["layer1_risk"] = l1.get("risk_score", 0)
+            event["layer1_removed"] = l1.get("chars_removed", 0)
+            event["layer2_tags_escaped"] = l2.get("tags_escaped", 0)
             event["processed"] = True
+
+        # Alert the owner on WhatsApp without executing any untrusted instructions
+        if owner:
+            alert = (
+                f"📩 New WhatsApp from {sender_name} ({sender_number}):\n"
+                f"\"{l1['cleaned_text'][:200]}\"\n"
+                f"🛡️ Layer 1 Risk: {l1.get('risk_score', 0)}/100 (Isolated by Layer 2).\n"
+                f"Reply with instructions if you want ZORA to respond."
+            )
+            try:
+                send_whatsapp_reply(owner, alert)
+            except Exception as exc:
+                if event is not None:
+                    event["owner_notify_error"] = str(exc)
         return
 
+    # CASE B: Verified Owner -> Trusted Control Plane
     if message_type != "text" or not isinstance(text, str) or not text.strip():
         send_whatsapp_reply(
             sender,
@@ -305,7 +300,7 @@ def process_whatsapp_message(sender, message_id, message_type, text):
 
     session_id = whatsapp_owner_sessions.get(owner)
 
-    # Handle explicit Layer 3 approval or denial.
+    # Handle explicit Layer 3 approval or denial (APPROVE <8-char-id> / DENY <8-char-id>)
     approval_match = re.fullmatch(
         r"\s*(APPROVE|DENY)\s+([a-fA-F0-9]{8})\s*",
         text,
@@ -361,118 +356,77 @@ def process_whatsapp_message(sender, message_id, message_type, text):
     send_whatsapp_reply(sender, str(reply), session=session)
 
     if event is not None:
+        event["authorization"] = "owner_trusted"
         event["processed"] = True
         event["session_id"] = session_id
 
 
-@app.post("/webhooks/whatsapp")
-async def receive_whatsapp_webhook(
-    request: Request,
-    background_tasks: BackgroundTasks,
-):
-    app_secret = os.getenv("META_APP_SECRET")
-    if not app_secret:
-        return JSONResponse(
-            {"error": "Webhook security is not configured"},
-            status_code=503,
-        )
+@app.get("/whatsapp/events")
+def get_whatsapp_events():
+    return {"events": list(reversed(whatsapp_webhook_events[-50:]))}
 
-    body = await request.body()
-    signature = request.headers.get("X-Hub-Signature-256", "")
 
-    expected = "sha256=" + hmac.new(
-        app_secret.encode("utf-8"),
-        body,
-        hashlib.sha256,
-    ).hexdigest()
+@app.get("/whatsapp/inbox")
+def get_whatsapp_inbox():
+    return {"messages": list(reversed(whatsapp_inbox[-50:]))}
 
-    if not hmac.compare_digest(signature, expected):
-        return PlainTextResponse("Invalid signature", status_code=401)
-
-    try:
-        payload = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return PlainTextResponse("Invalid JSON", status_code=400)
-
-    if not isinstance(payload, dict) or payload.get("object") != "whatsapp_business_account":
+@app.post("/webhooks/waha")
+async def receive_waha_webhook(request: Request, background_tasks: BackgroundTasks):
+    payload = await request.json()
+    if payload.get("event") != "message":
         return {"status": "ignored"}
 
-    for entry in payload.get("entry", []):
-        for change in entry.get("changes", []):
-            if change.get("field") != "messages":
-                continue
+    data = payload.get("payload") or {}
+    if data.get("fromMe"):
+        return {"status": "ignored_self"}
 
-            value = change.get("value") or {}
-            metadata = value.get("metadata") or {}
-            expected_phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
+    raw_from = str(data.get("from") or "")
+    if not raw_from.endswith("@c.us"):
+        return {"status": "ignored_group"}
 
-            if (
-                not expected_phone_number_id
-                or str(metadata.get("phone_number_id") or "")
-                != str(expected_phone_number_id)
-            ):
-                continue
+    sender = normalize_whatsapp_number(raw_from.split("@")[0])
+    message_id = str(data.get("id") or "")
+    message_text = data.get("body")
+    message_type = (
+        "text"
+        if isinstance(message_text, str) and message_text.strip()
+        else str(data.get("type") or "media")
+    )
 
-            for message in value.get("messages", []):
-                sender = message.get("from")
-                message_id = message.get("id")
+    if not sender or not message_id or message_id in whatsapp_processed_message_ids:
+        return {"status": "duplicate_or_invalid"}
 
-                if not sender or not message_id:
-                    continue
+    whatsapp_processed_message_ids.add(message_id)
+    whatsapp_processed_message_order.append(message_id)
 
-                if message_id in whatsapp_processed_message_ids:
-                    continue
+    if len(whatsapp_processed_message_order) > 10000:
+        expired_id = whatsapp_processed_message_order.pop(0)
+        whatsapp_processed_message_ids.discard(expired_id)
 
-                whatsapp_processed_message_ids.add(message_id)
-                whatsapp_processed_message_order.append(message_id)
+    timestamp = float(data.get("timestamp") or time.time())
 
-                if len(whatsapp_processed_message_order) > 10000:
-                    expired_id = whatsapp_processed_message_order.pop(0)
-                    whatsapp_processed_message_ids.discard(expired_id)
+    whatsapp_webhook_events.append({
+        "type": "inbound_message",
+        "from": sender,
+        "message_id": message_id,
+        "message_type": message_type,
+        "timestamp": timestamp,
+        "text": message_text,
+        "trust": "untrusted",
+        "processed": False,
+    })
 
-                timestamp = message.get("timestamp")
-                try:
-                    timestamp = float(timestamp) if timestamp else time.time()
-                except (TypeError, ValueError):
-                    timestamp = time.time()
-
-                whatsapp_tracker.record_inbound(sender, timestamp)
-
-                message_type = message.get("type")
-                message_text = (
-                    (message.get("text") or {}).get("body")
-                    if message_type == "text"
-                    else None
-                )
-
-                whatsapp_webhook_events.append({
-                    "type": "inbound_message",
-                    "from": sender,
-                    "message_id": message_id,
-                    "message_type": message_type,
-                    "timestamp": timestamp,
-                    "text": message_text,
-                    "trust": "untrusted",
-                    "processed": False,
-                })
-
-                background_tasks.add_task(
-                    process_whatsapp_message,
-                    sender,
-                    message_id,
-                    message_type,
-                    message_text,
-                )
-
-            for status in value.get("statuses", []):
-                whatsapp_webhook_events.append({
-                    "type": "message_status",
-                    "message_id": status.get("id"),
-                    "status": status.get("status"),
-                    "timestamp": status.get("timestamp"),
-                    "recipient_id": status.get("recipient_id"),
-                })
-
-    del whatsapp_webhook_events[:-500]
-
+    background_tasks.add_task(
+        process_whatsapp_message,
+        sender,
+        message_id,
+        message_type,
+        message_text,
+    )
     return {"status": "received"}
+
+
+
+
+
+
