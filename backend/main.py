@@ -34,6 +34,8 @@ from backend.pdf_provider import LocalPDFReader
 from backend.web_fetcher import SafeWebFetcher
 
 
+
+
 whatsapp_webhook_events = []
 whatsapp_inbox = []
 whatsapp_owner_sessions = {}
@@ -430,3 +432,125 @@ async def receive_waha_webhook(request: Request, background_tasks: BackgroundTas
 
 
 
+
+import os
+from pathlib import Path
+from urllib.parse import urlencode
+from fastapi import Request
+from fastapi.responses import RedirectResponse
+from google_auth_oauthlib.flow import Flow
+from googleapiclient.discovery import build
+
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
+GOOGLE_OAUTH_SCOPES = [
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.send",
+]
+
+import json as _json
+import os as _os
+import time as _time
+_os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+
+_VERIFIER_STORE = Path(".oauth_verifiers.json")
+
+def _load_verifiers() -> dict[str, list]:
+    if not _VERIFIER_STORE.exists():
+        return {}
+    try:
+        data = _json.loads(_VERIFIER_STORE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _save_verifiers(data: dict[str, list]) -> None:
+    _VERIFIER_STORE.write_text(_json.dumps(data), encoding="utf-8")
+
+def _put_verifier(state: str, verifier: str) -> None:
+    now = _time.time()
+    data = {k: v for k, v in _load_verifiers().items() if isinstance(v, list) and len(v) == 2 and now - float(v[1]) <= 600.0}
+    data[state] = [verifier, now]
+    _save_verifiers(data)
+
+def _pop_verifier(state: str) -> str | None:
+    if not state:
+        return None
+    now = _time.time()
+    data = {k: v for k, v in _load_verifiers().items() if isinstance(v, list) and len(v) == 2 and now - float(v[1]) <= 600.0}
+    entry = data.pop(state, None)
+    _save_verifiers(data)
+    if entry:
+        return str(entry[0])
+    return None
+
+@app.get("/auth/google/login")
+def auth_google_login(request: Request):
+    _os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
+    redirect_uri = str(request.url_for("auth_google_callback"))
+    secret_file = _os.getenv("GMAIL_CLIENT_SECRET_FILE", "client_secret.json")
+    flow = Flow.from_client_secrets_file(
+        secret_file,
+        scopes=GOOGLE_OAUTH_SCOPES,
+        redirect_uri=redirect_uri,
+    )
+    auth_url, state = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+    )
+    if getattr(flow, "code_verifier", None):
+        _put_verifier(state, flow.code_verifier)
+    return RedirectResponse(auth_url)
+
+@app.get("/auth/google/callback")
+def auth_google_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    if error or not code:
+        return RedirectResponse(f"{FRONTEND_URL}/?auth_error={error or 'missing_code'}")
+
+    try:
+        _os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
+        redirect_uri = str(request.url_for("auth_google_callback"))
+        secret_file = _os.getenv("GMAIL_CLIENT_SECRET_FILE", "client_secret.json")
+        flow = Flow.from_client_secrets_file(
+            secret_file,
+            scopes=GOOGLE_OAUTH_SCOPES,
+            redirect_uri=redirect_uri,
+        )
+        verifier = _pop_verifier(state)
+        if verifier:
+            flow.code_verifier = verifier
+
+        flow.fetch_token(code=code)
+        creds = flow.credentials
+
+        token_file = _os.getenv("GMAIL_TOKEN_FILE", "token.json")
+        Path(token_file).write_text(creds.to_json(), encoding="utf-8")
+
+        user_email = ""
+        user_name = ""
+        try:
+            oauth_service = build("oauth2", "v2", credentials=creds)
+            profile = oauth_service.userinfo().get().execute()
+            user_email = profile.get("email", "") or ""
+            user_name = profile.get("name", "") or ""
+        except Exception:
+            import urllib.request as _req
+            req = _req.Request(
+                "https://www.googleapis.com/oauth2/v2/userinfo",
+                headers={"Authorization": f"Bearer {creds.token}"},
+            )
+            with _req.urlopen(req, timeout=10) as resp:
+                profile = _json.loads(resp.read().decode("utf-8"))
+                user_email = profile.get("email", "") or ""
+                user_name = profile.get("name", "") or ""
+
+        params = urlencode({"auth_email": user_email, "auth_name": user_name})
+        return RedirectResponse(f"{FRONTEND_URL}/?{params}")
+    except Exception as exc:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"{type(exc).__name__}: {exc}"},
+        )

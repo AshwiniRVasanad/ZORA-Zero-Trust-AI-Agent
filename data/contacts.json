@@ -1,0 +1,39 @@
+{
+  "contacts": [
+    {
+      "id": "5eb0cb18",
+      "name": "D Srija",
+      "email": "",
+      "whatsapp": "918867264074",
+      "source": "manual"
+    },
+    {
+      "id": "1183b1bd",
+      "name": "Ashwini TM",
+      "email": "",
+      "whatsapp": "917204062164",
+      "source": "manual"
+    },
+    {
+      "id": "a88ccb5b",
+      "name": "Ashwini RV",
+      "email": "",
+      "whatsapp": "918317446773",
+      "source": "manual"
+    },
+    {
+      "id": "1bca3206",
+      "name": "Tejashwini",
+      "email": "",
+      "whatsapp": "918088534304",
+      "source": "manual"
+    },
+    {
+      "id": "5e357221",
+      "name": "Tejashwini YG",
+      "email": "",
+      "whatsapp": "916362560942",
+      "source": "manual"
+    }
+  ]
+}
