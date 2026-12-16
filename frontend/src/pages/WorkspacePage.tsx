@@ -2038,3 +2038,4 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
     </div>
   );
 }
+
