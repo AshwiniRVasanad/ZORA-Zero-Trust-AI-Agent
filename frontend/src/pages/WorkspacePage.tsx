@@ -1,4 +1,4 @@
-﻿import { useState, useEffect, useMemo, type FormEvent } from "react";
+﻿import { useState, useRef, useEffect, useMemo, type FormEvent } from "react";
 import { zoraApi, type BackendContact } from "../services/zoraApi";
 
 interface WorkspacePageProps {
@@ -513,6 +513,86 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
     ]);
   };
 
+  const [isListening, setIsListening] = useState(false);
+  const [isSpeakingReply, setIsSpeakingReply] = useState(false);
+  const [attachedFiles, setAttachedFiles] = useState<{ name: string; content: string; isPdf: boolean }[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const recognitionRef = useRef<any>(null);
+
+  const extractPdfText = async (file: File): Promise<string> => {
+    try {
+      const pdfjs: any = await import("pdfjs-dist");
+      if (pdfjs?.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
+        pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
+      }
+      const doc = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+      const pages: string[] = [];
+      for (let p = 1; p <= Math.min(doc.numPages || 1, 15); p++) {
+        const page = await doc.getPage(p);
+        const tc = await page.getTextContent();
+        const t = tc.items.map((item: any) => ("str" in item ? item.str : "")).join(" ").trim();
+        if (t) pages.push("[Page " + p + "] " + t);
+      }
+      return pages.join("\n").slice(0, 12000) || ("[PDF attached: " + file.name + "]");
+    } catch {
+      return "[PDF attached: " + file.name + " (" + Math.max(1, Math.round(file.size / 1024)) + " KB)]";
+    }
+  };
+
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    const processed = await Promise.all(
+      files.map(async (file) => {
+        const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+        const content = isPdf ? await extractPdfText(file) : (await file.text()).slice(0, 12000);
+        return { name: file.name, content, isPdf };
+      })
+    );
+    setAttachedFiles((prev) => [...prev, ...processed]);
+    e.target.value = "";
+  };
+
+  const handleToggleMic = () => {
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) {
+      alert("Speech input works in Chrome or Edge.");
+      return;
+    }
+    if (isListening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setIsListening(false);
+      return;
+    }
+    const rec = new SR();
+    rec.lang = "en-US";
+    rec.interimResults = false;
+    rec.onstart = () => setIsListening(true);
+    rec.onend = () => setIsListening(false);
+    rec.onerror = () => setIsListening(false);
+    rec.onresult = (ev: any) => {
+      const tx = ev.results?.[0]?.[0]?.transcript || "";
+      if (tx) setChatInput((prev: string) => (prev ? prev.trim() + " " + tx : tx));
+    };
+    recognitionRef.current = rec;
+    rec.start();
+  };
+
+  const handleSpeakText = (txt?: string) => {
+    if (!("speechSynthesis" in window)) return;
+    if (isSpeakingReply) {
+      window.speechSynthesis.cancel();
+      setIsSpeakingReply(false);
+      return;
+    }
+    if (!txt) return;
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(txt.slice(0, 1500));
+    u.onstart = () => setIsSpeakingReply(true);
+    u.onend = () => setIsSpeakingReply(false);
+    u.onerror = () => setIsSpeakingReply(false);
+    window.speechSynthesis.speak(u);
+  };
   const handleChatSubmit = (e: FormEvent) => {
     e.preventDefault();
     sendChatMessage(chatInput);
@@ -1356,6 +1436,35 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
                   ))}
                 </div>
 
+                {attachedFiles.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                    {attachedFiles.map((f, idx) => (
+                      <span
+                        key={f.name + "-" + idx}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 6,
+                          padding: "4px 10px",
+                          borderRadius: 999,
+                          fontSize: 12,
+                          background: "var(--surface)",
+                          border: "1px solid var(--cyan-border)",
+                          color: "var(--text)"
+                        }}
+                      >
+                        <span>{f.isPdf ? "PDF: " + f.name : f.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))}
+                          style={{ background: "transparent", border: "none", color: "var(--muted)", cursor: "pointer" }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <form
                   onSubmit={handleChatSubmit}
                   style={{
@@ -1363,16 +1472,45 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
                     alignItems: "center",
                     gap: 10,
                     padding: "8px 12px",
-                    borderRadius: 16,
-                    border: "1px solid var(--cyan-border)",
+                    borderRadius: 999,
+                    border: isListening ? "1px solid rgba(239, 68, 68, 0.75)" : "1px solid var(--cyan-border)",
                     background: "var(--surface)"
                   }}
                 >
                   <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept=".pdf,.txt,.md,.json,.csv,.log,.eml"
+                    onChange={handleFileSelect}
+                    style={{ display: "none" }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    title="Attach PDF or document"
+                    style={{
+                      width: 34,
+                      height: 34,
+                      borderRadius: "50%",
+                      border: "1px solid var(--line)",
+                      background: "transparent",
+                      color: "var(--text)",
+                      fontSize: 18,
+                      lineHeight: 1,
+                      display: "grid",
+                      placeItems: "center",
+                      cursor: "pointer",
+                      flexShrink: 0
+                    }}
+                  >
+                    +
+                  </button>
+                  <input
                     type="text"
                     value={chatInput}
                     onChange={(e) => setChatInput(e.target.value)}
-                    placeholder="Message ZORA Agent..."
+                    placeholder={isListening ? "Listening..." : "Message ZORA Agent..."}
                     style={{
                       flex: 1,
                       height: 38,
@@ -1384,22 +1522,61 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
                     }}
                   />
                   <button
+                    type="button"
+                    onClick={handleToggleMic}
+                    title={isListening ? "Stop mic" : "Speak prompt"}
+                    style={{
+                      width: 34,
+                      height: 34,
+                      borderRadius: "50%",
+                      border: "1px solid var(--line)",
+                      background: isListening ? "rgba(239, 68, 68, 0.18)" : "transparent",
+                      color: isListening ? "#f87171" : "var(--text)",
+                      fontSize: 14,
+                      display: "grid",
+                      placeItems: "center",
+                      cursor: "pointer",
+                      flexShrink: 0
+                    }}
+                  >
+                    {isListening ? "■" : "🎤"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSpeakText(chatInput)}
+                    title={isSpeakingReply ? "Stop speaking" : "Read prompt aloud"}
+                    style={{
+                      height: 34,
+                      padding: "0 12px",
+                      borderRadius: 999,
+                      border: "none",
+                      background: "var(--cyan)",
+                      color: "#041017",
+                      fontSize: 12,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      flexShrink: 0
+                    }}
+                  >
+                    {isSpeakingReply ? "Stop" : "Speak"}
+                  </button>
+                  <button
                     type="submit"
                     disabled={busy}
                     style={{
                       height: 36,
                       padding: "0 16px",
-                      borderRadius: 10,
+                      borderRadius: 999,
                       border: "none",
                       background: "var(--cyan)",
                       color: "#041017",
+                      fontSize: 13,
                       fontWeight: 700,
-                      fontSize: 13.5,
                       cursor: "pointer",
-                      opacity: busy ? 0.65 : 1
+                      flexShrink: 0
                     }}
                   >
-                    {busy ? "..." : "Send"}
+                    Send
                   </button>
                 </form>
               </div>
