@@ -1374,6 +1374,26 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
                       }}
                     >
                       {m.content}
+                      {m.role !== "user" && m.content && (
+                        <div style={{ marginTop: 8, display: "flex", gap: 8 }}>
+                          <button
+                            type="button"
+                            onClick={() => handleSpeakText(m.content)}
+                            title={isSpeakingReply ? "Stop reading" : "Read response aloud"}
+                            style={{
+                              padding: "4px 10px",
+                              borderRadius: 999,
+                              border: "1px solid var(--line)",
+                              background: "transparent",
+                              color: "var(--muted)",
+                              fontSize: 11,
+                              cursor: "pointer"
+                            }}
+                          >
+                            {isSpeakingReply ? "⏹ Stop" : "🔊 Read aloud"}
+                          </button>
+                        </div>
+                      )}
 
                       {m.approval && (
                         <div
