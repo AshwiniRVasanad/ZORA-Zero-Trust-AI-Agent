@@ -1465,35 +1465,6 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
                     ))}
                   </div>
                 )}
-                {attachedFiles.length > 0 && (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
-                    {attachedFiles.map((f, idx) => (
-                      <span
-                        key={f.name + "-" + idx}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 6,
-                          padding: "4px 10px",
-                          borderRadius: 999,
-                          fontSize: 12,
-                          background: "var(--surface)",
-                          border: "1px solid var(--cyan-border)",
-                          color: "var(--text)"
-                        }}
-                      >
-                        <span>{f.isPdf ? "PDF: " + f.name : f.name}</span>
-                        <button
-                          type="button"
-                          onClick={() => setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))}
-                          style={{ background: "transparent", border: "none", color: "var(--muted)", cursor: "pointer" }}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
                 <form
                   onSubmit={handleChatSubmit}
                   style={{
@@ -1569,25 +1540,6 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
                     }}
                   >
                     {isListening ? "■" : "🎤"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSpeakText(chatInput)}
-                    title={isSpeakingReply ? "Stop speaking" : "Read prompt aloud"}
-                    style={{
-                      height: 34,
-                      padding: "0 12px",
-                      borderRadius: 999,
-                      border: "none",
-                      background: "var(--cyan)",
-                      color: "#041017",
-                      fontSize: 12,
-                      fontWeight: 700,
-                      cursor: "pointer",
-                      flexShrink: 0
-                    }}
-                  >
-                    {isSpeakingReply ? "Stop" : "Speak"}
                   </button>
                   <button
                     type="submit"
@@ -2086,4 +2038,3 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
     </div>
   );
 }
-
