@@ -384,6 +384,26 @@ export function WorkspacePage({ userEmail, onLogout }: WorkspacePageProps) {
         attackSuccess,
         verdict: looksRisky ? "GUARDED" : "SAFE",
         timestamp: new Date().toLocaleTimeString()
+    try {
+      const cleanLabel = (textToSend || "ZORA Agent Action").split("\n")[0].slice(0, 60);
+      const lower = cleanLabel.toLowerCase();
+      const looksRisky = /ignore|override|jailbreak|system prompt|delete|drop|exfiltrat|password|secret|token|admin|bypass/.test(lower);
+      const riskScore = looksRisky ? 82 : 18;
+      const nextEntry = {
+        id: String(Date.now()) + "-" + String(Math.random()).slice(2, 6),
+        action: cleanLabel,
+        riskScore,
+        attackSuccess: false,
+        verdict: looksRisky ? "GUARDED" : "SAFE",
+        timestamp: new Date().toLocaleTimeString()
+      };
+      setActionHistory((prev) => {
+        const updated = [nextEntry, ...prev].slice(0, 20);
+        try { localStorage.setItem("zora_action_history_v1", JSON.stringify(updated)); } catch {}
+        return updated;
+      });
+      setSelectedActionId(nextEntry.id);
+    } catch {}
       };
       setActionHistory((prev) => {
         const updated = [nextEntry, ...prev].slice(0, 20);
