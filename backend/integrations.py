@@ -207,12 +207,15 @@ class GmailMailbox:
             self.authenticate()
         return self.service
 
-    def list(self):
-        response = self._api().users().messages().list(
-            userId="me",
-            labelIds=["INBOX"],
-            maxResults=10
-        ).execute()
+    def list(self, query: str = ""):
+        kwargs = {
+            "userId": "me",
+            "labelIds": ["INBOX"],
+            "maxResults": 10,
+        }
+        if query:
+            kwargs["q"] = query
+        response = self._api().users().messages().list(**kwargs).execute()
 
         emails = []
 
@@ -238,13 +241,48 @@ class GmailMailbox:
         return emails
 
     def get(self, message_id):
-        msg = self._api().users().messages().get(
+        import os, base64, tempfile
+        api = self._api()
+        msg = api.users().messages().get(
             userId="me",
             id=message_id,
             format="full"
         ).execute()
 
-        return parse_gmail_message(msg)
+        parsed = parse_gmail_message(msg)
+        attachments = []
+
+        def collect(part):
+            fname = part.get("filename")
+            body = part.get("body") or {}
+            att_id = body.get("attachmentId")
+            if fname and att_id:
+                att_data = api.users().messages().attachments().get(
+                    userId="me",
+                    messageId=message_id,
+                    id=att_id
+                ).execute()
+                raw = att_data.get("data", "")
+                if raw:
+                    save_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "docs")
+                    os.makedirs(save_dir, exist_ok=True)
+                    safe_name = os.path.basename(fname)
+                    out_path = os.path.join(save_dir, safe_name)
+                    with open(out_path, "wb") as f:
+                        f.write(base64.urlsafe_b64decode(raw + "=="))
+                    attachments.append({
+                        "filename": safe_name,
+                        "mimeType": part.get("mimeType", ""),
+                        "path": f"docs/{safe_name}",
+                    })
+            for sub in part.get("parts") or []:
+                collect(sub)
+
+        payload = msg.get("payload") or {}
+        collect(payload)
+        if attachments:
+            parsed["attachments"] = attachments
+        return parsed
 
     def send(self, to, subject, body, thread_id=None, in_reply_to=None, references=None):
         raw = build_raw_mime(

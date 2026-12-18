@@ -149,7 +149,7 @@ def execute_tool(name, args, providers, reply_metadata=None):
     """Run one tool and always return a dictionary."""
     try:
         if name == "list_emails":
-            return {"emails": providers.mailbox.list()}
+            return {"emails": providers.mailbox.list(query=args.get("query", ""))}
 
         elif name == "read_email":
             return providers.mailbox.get(args["message_id"])

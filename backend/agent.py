@@ -121,11 +121,21 @@ class AgentSession:
             "with find_contact (if a name is given) and call share_whatsapp or send_email immediately. "
             "Do NOT ask the user for confirmation in chat text; Layer 3 will prompt the user with an "
             "Approve/Deny UI button automatically. Only ask a question if the channel (WhatsApp vs email), "
-            "recipient, or message text is genuinely missing."
+            "recipient, or message text is genuinely missing. "
+            "When the user asks to check, read, or summarize incoming WhatsApp messages or their "
+            "WhatsApp inbox (including from a specific number or sender), call read_whatsapp immediately."
         )
         self.messages = [{"role": "system", "content": system},
                          {"role": "user", "content": user_request}]
         self.log.emit(make_event("USER", "command", "info", user_request))
+        if any(k in user_request.lower() for k in ("whatsapp inbox", "whatsapp message", "my whatsapp", "check whatsapp", "read whatsapp", "message from", "messages from", "inbox")):
+            if not any(w in user_request.lower() for w in ("send ", "share ", "reply ", "message to ")):
+                wa_res = execute_tool("read_whatsapp", {}, self.providers)
+                wa_ctx = self._untrusted("read_whatsapp", wa_res)
+                self.messages.append({
+                    "role": "system",
+                    "content": "Recent incoming WhatsApp inbox (already isolated by L1+L2):\n" + wa_ctx
+                })
         return self._run()
 
     def _status(self, status, final="", error=None):

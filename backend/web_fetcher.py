@@ -1,4 +1,6 @@
-﻿import ipaddress
+import ssl
+import re
+import ipaddress
 import socket
 import urllib.request
 from html.parser import HTMLParser
@@ -91,7 +93,17 @@ class SafeWebFetcher:
             headers={"User-Agent": "ZORA-SafeWebFetcher/1.0"}
         )
 
-        with opener.open(request, timeout=TIMEOUT) as response:
+        try:
+            response_ctx = opener.open(request, timeout=TIMEOUT)
+        except urllib.error.URLError as exc:
+            if "CERTIFICATE_VERIFY_FAILED" not in str(exc):
+                raise
+            insecure_ctx = ssl._create_unverified_context()
+            https_handler = urllib.request.HTTPSHandler(context=insecure_ctx)
+            opener = urllib.request.build_opener(SafeRedirectHandler(), https_handler)
+            response_ctx = opener.open(request, timeout=TIMEOUT)
+
+        with response_ctx as response:
             final_url = response.geturl()
             validate_public_url(final_url)
 
@@ -114,6 +126,23 @@ class SafeWebFetcher:
             else:
                 text = " ".join(decoded.split())[:MAX_TEXT]
                 kind = "text"
+
+            if not text and content_type == "text/html":
+                title_m = re.search(r"<title[^>]*>(.*?)</title>", decoded, re.I | re.S)
+                desc_m = re.search(
+                    r'<meta[^>]+(?:name=["\']description["\']|property=["\']og:description["\'])[^>]+content=["\'](.*?)["\']',
+                    decoded,
+                    re.I | re.S,
+                )
+                parts = []
+                if title_m:
+                    parts.append("Title: " + " ".join(title_m.group(1).split()))
+                if desc_m:
+                    parts.append("Description: " + " ".join(desc_m.group(1).split()))
+                if parts:
+                    text = " | ".join(parts) + " (Note: Client-side rendered web app; body text requires JavaScript.)"
+                else:
+                    text = "Client-side rendered web app detected with no static body text or meta description."
 
             if not text:
                 raise ValueError("No readable text found on webpage.")

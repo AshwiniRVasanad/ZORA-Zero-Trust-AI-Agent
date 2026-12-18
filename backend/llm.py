@@ -17,6 +17,7 @@ review must come from the real model, never from these.
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 from dotenv import load_dotenv
 
@@ -26,6 +27,8 @@ load_dotenv()
 def build_chat_request(model, messages, tools=None, temperature=0.0):
     body = {
         "model": model,
+        "reasoning_effort": "low",
+        "max_tokens": 512,
         "messages": messages,
         "temperature": temperature
     }
@@ -88,16 +91,15 @@ def parse_chat_response(resp):
 
 def _http_post(url, headers, payload, timeout=60):
     data = json.dumps(payload).encode("utf-8")
-    for attempt in range(4):
-        req_headers = {"User-Agent": "ZORA-Agent/1.0", **headers}; req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    for attempt in range(2):
+        req_headers = {"User-Agent": "ZORA-Agent/1.0", **headers}
+        req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            if exc.code in (400, 429) and attempt < 3:
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                wait_s = float(retry_after) if (retry_after and retry_after.replace(".", "", 1).isdigit()) else (2.5 * (attempt + 1))
-                time.sleep(min(wait_s, 12.0))
+            if exc.code == 400 and attempt == 0:
+                time.sleep(0.8)
                 continue
             raise
 
@@ -141,12 +143,32 @@ class OpenAICompatLLM:
         if self.post_fn:
             response = self.post_fn(url, headers, body)
         else:
-            response = _http_post(
-                url,
-                headers,
-                body,
-                self.timeout
-            )
+            fallbacks = [
+                os.environ.get("LLM_FALLBACK_MODEL", "qwen/qwen3.8-27b"),
+            ]
+            candidates = [self.model] + [m for m in fallbacks if m and m != self.model]
+            last_exc = None
+            response = None
+            for round_idx in range(2):
+                for candidate in candidates:
+                    try:
+                        req_body = body if candidate == self.model else build_chat_request(candidate, messages, tools)
+                        response = _http_post(url, headers, req_body, self.timeout)
+                        break
+                    except urllib.error.HTTPError as exc:
+                        last_exc = exc
+                        if exc.code == 429:
+                            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                            wait_s = min(float(retry_after) + 0.5, 3.0) if retry_after and retry_after.replace(".", "", 1).isdigit() else 4.0
+                            time.sleep(wait_s)
+                            continue
+                        if exc.code in (400, 404):
+                            continue
+                        raise
+                if response is not None:
+                    break
+            if response is None and last_exc is not None:
+                raise last_exc
 
         return parse_chat_response(response)
 
